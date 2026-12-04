@@ -1,0 +1,259 @@
+# ==============================================================================
+# Kubernetes Job Manifest — 19 CIS Talos Linux v2.0.0 Kernel Sysctl Controls
+# ==============================================================================
+# Why a Job instead of a DaemonSet:
+#   A Job runs once to completion and exits cleanly without leaving sleeping
+#   pods running on your nodes.
+#
+# Recommended Usage (runs across ALL Talos nodes, prints all 19 checks directly
+# to your terminal, and auto-cleans up the temporary Jobs):
+#   ./talos-scripts/run-k8s-sysctl-audit.sh
+#
+# Single-node manual Job usage:
+#   kubectl apply -f talos-scripts/k8s-cis-sysctl-audit-job.yaml
+#   kubectl -n talos-cis-audit wait --for=condition=complete job/talos-cis-sysctl-audit --timeout=60s
+#   kubectl -n talos-cis-audit logs job/talos-cis-sysctl-audit
+#   kubectl delete -f talos-scripts/k8s-cis-sysctl-audit-job.yaml
+# ==============================================================================
+
+---
+# 1. Dedicated Namespace with `privileged` Pod Security Standards (PSS) labels.
+#    Why? Talos defaults to `baseline` PSS (and CIS 3.2 recommends `restricted`),
+#    both of which block pods using `hostNetwork: true`. Labeling this isolated
+#    namespace `privileged` permits our read-only audit Job to schedule.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: talos-cis-audit
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+
+---
+# 2. ConfigMap storing the POSIX `/bin/sh` audit script.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: talos-cis-sysctl-audit-script
+  namespace: talos-cis-audit
+data:
+  talos-linux-cis-2.0.0-check.sh: |
+    #!/bin/sh
+    # ==========================================================================
+    # CIS Linux v2.0.0 / CIS Talos v2.0.0 (Sections 5.1.1 & 5.2.1-5.2.8) Checker
+    # ==========================================================================
+    # Evaluates the 19 runtime kernel network parameters directly via `/proc/sys`
+    # using pure POSIX `/bin/sh` + `cat` (no `sysctl` binary or `bash` needed).
+    #
+    # Exit codes:
+    #   0 = All 19 checks passed (or skipped cleanly via env flags)
+    #   1 = One or more checks failed
+
+    # Treat unset variables as errors so typos fail loudly.
+    set -u
+
+    FAILURES=0
+    PASSED=0
+
+    # Optional overrides for CIS Talos 5.2.8 (Reverse Path Filtering / rp_filter).
+    # Set ALLOW_LOOSE_RP_FILTER=1 if your CNI requires loose mode (2).
+    # Set SKIP_RP_FILTER=1 if your cluster uses BGP/OSPF or asymmetric routing.
+    ALLOW_LOOSE_RP_FILTER="${ALLOW_LOOSE_RP_FILTER:-0}"
+    SKIP_RP_FILTER="${SKIP_RP_FILTER:-0}"
+
+    # read_sysctl <dot.separated.key>
+    # Converts e.g. "net.ipv4.tcp_syncookies" -> "net/ipv4/tcp_syncookies" and
+    # prints the live kernel value from /proc/sys (or /host/proc/sys).
+    read_sysctl() {
+      key_dots="$1"
+      key_path=$(printf '%s' "$key_dots" | tr '.' '/')
+
+      # Fallback if hostPID=true and hostNetwork=false (not needed when Job has hostNetwork: true).
+      case "$key_dots" in
+        net.*)
+          if command -v nsenter >/dev/null 2>&1 && [ -r /proc/1/ns/net ]; then
+            val=$(nsenter -t 1 -n cat "/proc/sys/$key_path" 2>/dev/null) && {
+              printf '%s' "$val"
+              return 0
+            }
+          fi
+          ;;
+      esac
+
+      if [ -r "/host/proc/sys/$key_path" ]; then
+        cat "/host/proc/sys/$key_path" 2>/dev/null
+        return $?
+      elif [ -r "/proc/sys/$key_path" ]; then
+        cat "/proc/sys/$key_path" 2>/dev/null
+        return $?
+      fi
+
+      return 1
+    }
+
+    # check_eq <linux-bench-id> <talos-pdf-id> <sysctl-key> <expected-val> <desc>
+    check_eq() {
+      cis_id="$1"
+      talos_id="$2"
+      param="$3"
+      expected="$4"
+      desc="$5"
+
+      if [ "$SKIP_RP_FILTER" = "1" ] && { [ "$cis_id" = "3.2.7.a" ] || [ "$cis_id" = "3.2.7.b" ]; }; then
+        printf '[INFO] %s (Talos %s) - %s skipped (asymmetric routing environment)\n' "$cis_id" "$talos_id" "$desc"
+        PASSED=$((PASSED + 1))
+        return 0
+      fi
+
+      actual=$(read_sysctl "$param") || {
+        # If IPv6 is disabled in the kernel, net.ipv6.* paths do not exist.
+        case "$param" in
+          net.ipv6.*)
+            printf '[INFO] %s (Talos %s) - %s (%s not present; IPv6 disabled)\n' "$cis_id" "$talos_id" "$desc" "$param"
+            PASSED=$((PASSED + 1))
+            return 0
+            ;;
+        esac
+        printf '[FAIL] %s (Talos %s) - %s: unable to read %s\n' "$cis_id" "$talos_id" "$desc" "$param"
+        FAILURES=$((FAILURES + 1))
+        return 1
+      }
+
+      if [ "$actual" = "$expected" ]; then
+        printf '[PASS] %s (Talos %s) - %s (%s = %s)\n' "$cis_id" "$talos_id" "$desc" "$param" "$actual"
+        PASSED=$((PASSED + 1))
+        return 0
+      fi
+
+      if [ "$ALLOW_LOOSE_RP_FILTER" = "1" ] && { [ "$cis_id" = "3.2.7.a" ] || [ "$cis_id" = "3.2.7.b" ]; } && [ "$actual" = "2" ]; then
+        printf '[PASS] %s (Talos %s) - %s (%s = %s; loose mode allowed)\n' "$cis_id" "$talos_id" "$desc" "$param" "$actual"
+        PASSED=$((PASSED + 1))
+        return 0
+      fi
+
+      printf '[FAIL] %s (Talos %s) - %s (expected %s=%s, got %s)\n' "$cis_id" "$talos_id" "$desc" "$param" "$expected" "$actual"
+      FAILURES=$((FAILURES + 1))
+      return 1
+    }
+
+    # --- Execute all 19 checks mapped to CIS_Talos_Linux_Benchmark_v2.0.0.pdf ---
+
+    # CIS Linux 3.1.2.a/b -> CIS Talos v2.0.0 5.1.1 (Level 2)
+    check_eq "3.1.2.a" "5.1.1" "net.ipv4.conf.all.send_redirects" "0" "Ensure packet redirect sending is disabled (all)"
+    check_eq "3.1.2.b" "5.1.1" "net.ipv4.conf.default.send_redirects" "0" "Ensure packet redirect sending is disabled (default)"
+
+    # CIS Linux 3.2.1.a/b/e/f -> CIS Talos v2.0.0 5.2.1 (Level 1)
+    check_eq "3.2.1.a" "5.2.1" "net.ipv4.conf.all.accept_source_route" "0" "Ensure IPv4 source routed packets are not accepted (all)"
+    check_eq "3.2.1.b" "5.2.1" "net.ipv4.conf.default.accept_source_route" "0" "Ensure IPv4 source routed packets are not accepted (default)"
+    check_eq "3.2.1.e" "5.2.1" "net.ipv6.conf.all.accept_source_route" "0" "Ensure IPv6 source routed packets are not accepted (all)"
+    check_eq "3.2.1.f" "5.2.1" "net.ipv6.conf.default.accept_source_route" "0" "Ensure IPv6 source routed packets are not accepted (default)"
+
+    # CIS Linux 3.2.2.a/b/e/f -> CIS Talos v2.0.0 5.2.2 (Level 2)
+    check_eq "3.2.2.a" "5.2.2" "net.ipv4.conf.all.accept_redirects" "0" "Ensure IPv4 ICMP redirects are not accepted (all)"
+    check_eq "3.2.2.b" "5.2.2" "net.ipv4.conf.default.accept_redirects" "0" "Ensure IPv4 ICMP redirects are not accepted (default)"
+    check_eq "3.2.2.e" "5.2.2" "net.ipv6.conf.all.accept_redirects" "0" "Ensure IPv6 ICMP redirects are not accepted (all)"
+    check_eq "3.2.2.f" "5.2.2" "net.ipv6.conf.default.accept_redirects" "0" "Ensure IPv6 ICMP redirects are not accepted (default)"
+
+    # CIS Linux 3.2.3.a/b -> CIS Talos v2.0.0 5.2.3 (Level 2)
+    check_eq "3.2.3.a" "5.2.3" "net.ipv4.conf.all.secure_redirects" "0" "Ensure secure ICMP redirects are not accepted (all)"
+    check_eq "3.2.3.b" "5.2.3" "net.ipv4.conf.default.secure_redirects" "0" "Ensure secure ICMP redirects are not accepted (default)"
+
+    # CIS Linux 3.2.4.a/b -> CIS Talos v2.0.0 5.2.4 (Level 2)
+    check_eq "3.2.4.a" "5.2.4" "net.ipv4.conf.all.log_martians" "1" "Ensure suspicious (martian) packets are logged (all)"
+    check_eq "3.2.4.b" "5.2.4" "net.ipv4.conf.default.log_martians" "1" "Ensure suspicious (martian) packets are logged (default)"
+
+    # CIS Linux 3.2.5.a -> CIS Talos v2.0.0 5.2.5 (Level 1)
+    check_eq "3.2.5.a" "5.2.5" "net.ipv4.icmp_echo_ignore_broadcasts" "1" "Ensure broadcast ICMP requests are ignored"
+
+    # CIS Linux 3.2.6.a -> CIS Talos v2.0.0 5.2.6 (Level 1)
+    check_eq "3.2.6.a" "5.2.6" "net.ipv4.icmp_ignore_bogus_error_responses" "1" "Ensure bogus ICMP responses are ignored"
+
+    # CIS Linux 3.2.7.a/b -> CIS Talos v2.0.0 5.2.8 (Level 2 - symmetrical routes only)
+    check_eq "3.2.7.a" "5.2.8" "net.ipv4.conf.all.rp_filter" "1" "Ensure Reverse Path Filtering is enabled (all)"
+    check_eq "3.2.7.b" "5.2.8" "net.ipv4.conf.default.rp_filter" "1" "Ensure Reverse Path Filtering is enabled (default)"
+
+    # CIS Linux 3.2.8.a -> CIS Talos v2.0.0 5.2.7 (Level 1)
+    check_eq "3.2.8.a" "5.2.7" "net.ipv4.tcp_syncookies" "1" "Ensure TCP SYN Cookies is enabled"
+
+    printf '\nSummary: %d passed, %d failed (out of 19 CIS_Talos_Linux_Benchmark_v2.0.0.pdf aligned checks)\n' "$PASSED" "$FAILURES"
+
+    if [ "$FAILURES" -gt 0 ]; then
+      exit 1
+    fi
+    exit 0
+
+---
+# 3. Kubernetes Job running the ConfigMap script once to completion.
+#    Note: `run-k8s-sysctl-audit.sh` dynamically sets `name` and `nodeName`
+#    from this template so every Talos node (control plane + worker) is audited.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: talos-cis-sysctl-audit
+  namespace: talos-cis-audit
+  labels:
+    app: talos-cis-sysctl-audit
+spec:
+  # Keep failed/completed pod history tidy; script runs once and exits cleanly.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 300
+  template:
+    metadata:
+      labels:
+        app: talos-cis-sysctl-audit
+    spec:
+      # Share the Talos node's network namespace so /proc/sys/net/* inside this
+      # Job pod reads the real Talos host kernel network parameters.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      restartPolicy: Never
+      # Allow scheduling on both control plane (tainted) and worker nodes.
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: cis-sysctl-audit
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              printf '=== Node: %s ===\n' "$NODE_NAME"
+              # Always exit 0 from the Job container so Kubernetes marks the Job
+              # `Complete` (not `Failed`) even when sysctl drift is detected;
+              # `run-k8s-sysctl-audit.sh` parses the printed Summary for pass/fail.
+              /bin/sh /scripts/talos-linux-cis-2.0.0-check.sh || true
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            # Uncomment if your CNI/routing requires relaxed rp_filter (Talos 5.2.8):
+            # - name: ALLOW_LOOSE_RP_FILTER
+            #   value: "1"
+            # - name: SKIP_RP_FILTER
+            #   value: "1"
+          # Least-privilege container hardening: read-only rootfs and all Linux
+          # capabilities dropped (reading /proc/sys/net requires zero capabilities).
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+          volumeMounts:
+            - name: audit-script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: audit-script
+          configMap:
+            name: talos-cis-sysctl-audit-script
+            defaultMode: 0555

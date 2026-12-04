@@ -1,0 +1,114 @@
+# ==============================================================================
+# Talos Linux Declarative Machine Configuration Patch — Network Kernel Sysctls
+# ==============================================================================
+# Purpose:
+#   Hardens Talos Linux kernel network parameters (/proc/sys/net/*) to satisfy
+#   all 9 sysctl-based recommendations (19 individual checks) in:
+#     CIS_Talos_Linux_Benchmark_v2.0.0.pdf -> Sections 5.1.1 & 5.2.1–5.2.8
+#
+# Why this patch exists:
+#   Talos Linux has NO /etc/sysctl.conf and NO /etc/sysctl.d/*.conf.
+#   Instead, Talos's PID 1 init daemon (`machined`) reconciles `machine.sysctls`
+#   directly into /proc/sys/* at boot and immediately upon `talosctl patch`
+#   without requiring a node reboot.
+#
+# IMPORTANT Talos YAML Rule:
+#   All values under `machine.sysctls` MUST be quoted strings (e.g., "0", "1"),
+#   NOT unquoted integers. Unquoted numbers will fail Talos schema validation.
+#
+# How to test safely (auto-reverts in 60s if network connectivity breaks):
+#   export TALOSCONFIG=/path/to/talosconfig
+#   talosctl patch machineconfig --nodes <NODE_IP> --patch @cis-sysctl-config.yaml --mode=try
+#
+# How to apply permanently:
+#   talosctl patch machineconfig --nodes <NODE_IP> --patch @cis-sysctl-config.yaml
+# ==============================================================================
+
+machine:
+  sysctls:
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.1.1 (Level 2) | CIS Linux 3.1.2.a & 3.1.2.b
+    # --------------------------------------------------------------------------
+    # Disables sending ICMP redirect messages to other hosts/routers.
+    # `all` applies to existing network interfaces; `default` applies to any
+    # future interfaces created later (e.g., CNI virtual interfaces).
+    # Talos default: 1 (enabled). Recommended: "0".
+    net.ipv4.conf.all.send_redirects: "0"
+    net.ipv4.conf.default.send_redirects: "0"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.1 (Level 1) | CIS Linux 3.2.1.a, b, e, f
+    # --------------------------------------------------------------------------
+    # Rejects source-routed packets where the sender specifies the network path
+    # instead of letting routers decide (prevents IP spoofing / DMZ bypass).
+    # Covers both IPv4 and IPv6, for both existing (`all`) and future (`default`).
+    net.ipv4.conf.all.accept_source_route: "0"
+    net.ipv4.conf.default.accept_source_route: "0"
+    net.ipv6.conf.all.accept_source_route: "0"
+    net.ipv6.conf.default.accept_source_route: "0"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.2 (Level 2) | CIS Linux 3.2.2.a, b, e, f
+    # --------------------------------------------------------------------------
+    # Rejects ICMP redirect messages so external routers/attackers cannot alter
+    # this node's routing table to intercept traffic.
+    # Talos default: all=0, default=1, ipv6.all=1, ipv6.default=1.
+    net.ipv4.conf.all.accept_redirects: "0"
+    net.ipv4.conf.default.accept_redirects: "0"
+    net.ipv6.conf.all.accept_redirects: "0"
+    net.ipv6.conf.default.accept_redirects: "0"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.3 (Level 2) | CIS Linux 3.2.3.a & 3.2.3.b
+    # --------------------------------------------------------------------------
+    # Rejects "secure" ICMP redirects even when they appear to come from a
+    # configured default gateway (protects against a compromised gateway).
+    # Talos default: 1 (enabled). Recommended: "0".
+    net.ipv4.conf.all.secure_redirects: "0"
+    net.ipv4.conf.default.secure_redirects: "0"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.4 (Level 2) | CIS Linux 3.2.4.a & 3.2.4.b
+    # --------------------------------------------------------------------------
+    # Logs packets with impossible/un-routable source addresses ("martians")
+    # to the kernel log (dmesg / KmsgLogConfig) to detect spoofing attempts.
+    # Talos default: 0 (disabled). Recommended: "1".
+    net.ipv4.conf.all.log_martians: "1"
+    net.ipv4.conf.default.log_martians: "1"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.5 (Level 1) | CIS Linux 3.2.5.a
+    # --------------------------------------------------------------------------
+    # Ignores ICMP echo/timestamp requests sent to broadcast/multicast addresses
+    # (prevents Smurf DDoS amplification attacks). Talos default: 1.
+    net.ipv4.icmp_echo_ignore_broadcasts: "1"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.6 (Level 1) | CIS Linux 3.2.6.a
+    # --------------------------------------------------------------------------
+    # Prevents the kernel from logging RFC-1122 non-compliant bogus ICMP errors
+    # from broadcast frames (protects log buffers from noise). Talos default: 1.
+    net.ipv4.icmp_ignore_bogus_error_responses: "1"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.7 (Level 1) | CIS Linux 3.2.8.a
+    # --------------------------------------------------------------------------
+    # Enables TCP SYN cookies so the node continues accepting valid TCP
+    # connections even if the half-open SYN backlog fills during a SYN flood.
+    # Talos default: 1.
+    net.ipv4.tcp_syncookies: "1"
+
+    # --------------------------------------------------------------------------
+    # CIS Talos v2.0.0 - 5.2.8 (Level 2) | CIS Linux 3.2.7.a & 3.2.7.b
+    # --------------------------------------------------------------------------
+    # Enables strict Reverse Path Filtering (1): drops incoming packets if the
+    # return route would NOT leave via the same interface the packet arrived on.
+    #
+    # WARNING (from CIS Talos PDF p. 56-57):
+    #   Only set to "1" if your cluster uses SYMMETRICAL routing.
+    #   If you use BGP/OSPF, multi-NIC asymmetric routing, or certain CNI overlay
+    #   modes that route traffic asymmetrically, strict rp_filter=1 will DROP
+    #   legitimate packets. In that case, remove these two lines (or test with
+    #   `--mode=try` first!). Talos default: 0.
+    net.ipv4.conf.all.rp_filter: "1"
+    net.ipv4.conf.default.rp_filter: "1"

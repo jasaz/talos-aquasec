@@ -1,0 +1,15 @@
+# Do not host CIS Benchmark PDFs on 3rd-party/GitHub sites (per CIS Terms of Use)
+*.pdf
+
+# Never commit cluster credentials or certificates
+*kubeconfig*
+*talosconfig*
+*.key
+*.crt
+*.pem
+
+# OS and editor artifacts
+.DS_Store
+*.swp
+*.swo
+*~
